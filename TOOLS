@@ -1,0 +1,187 @@
+import numpy as np, pandas as pd
+from pathlib import Path
+
+# ========= 0) Config
+DATA_PATH = Path("data")  # đổi thư mục dữ liệu của bạn
+PRICE_LIMIT_PCT = 0.07    # tham số biên độ trần/sàn (vd HOSE ~ 7%); điều chỉnh theo sàn/mốc thời gian
+COST_BPS = 12             # tổng phí + slippage (1 bps = 0.01%)
+TOP_K = 20                # số mã giữ trong danh mục
+REBAL_FREQ = "W-FRI"      # tái cân bằng mỗi thứ Sáu (tuần)
+MIN_VALUE_TRD = 5e9       # lọc thanh khoản: >= 5 tỷ VNĐ/ngày (median 20d)
+LOT = 100                 # lô chẵn 100
+TARGET_VOL = 0.15         # volatility targeting danh mục ~15%/năm
+SEED = 42
+np.random.seed(SEED)
+
+# ========= 1) Load
+prices = pd.read_csv(DATA_PATH/"prices.csv", parse_dates=["date"])
+index_df = pd.read_csv(DATA_PATH/"vnindex.csv", parse_dates=["date"])[["date","close"]].rename(columns={"close":"vnx_close"})
+
+# Chuẩn hóa & sort
+prices = prices.sort_values(["symbol","date"]).reset_index(drop=True)
+# Bỏ NA cơ bản
+prices = prices.dropna(subset=["open","high","low","close","volume","value_traded"])
+# Merge VNIndex
+prices = prices.merge(index_df, on="date", how="left").dropna(subset=["vnx_close"])
+
+# ========= 2) Tính return & features theo từng mã
+def add_features(df_sym):
+    df = df_sym.copy()
+    df["ret_d"]   = np.log(df["close"]).diff()
+    df["ret_1m"]  = np.log(df["close"]).diff(21)
+    df["ret_3m"]  = np.log(df["close"]).diff(63)
+    df["ret_12m"] = np.log(df["close"]).diff(252)
+    # Momentum 12-1M, 6-1M, 3-1M (loại tháng gần nhất để giảm reversal ngắn hạn)
+    df["mom12_1"] = np.log(df["close"].shift(21)).rolling(252-21).apply(lambda s: np.log(s.iloc[-1]) - np.log(s.iloc[0]) if len(s.dropna())>0 else np.nan, raw=False)
+    df["mom6_1"]  = np.log(df["close"].shift(21)).rolling(126-21).apply(lambda s: np.log(s.iloc[-1]) - np.log(s.iloc[0]) if len(s.dropna())>0 else np.nan, raw=False)
+    df["mom3_1"]  = np.log(df["close"].shift(21)).rolling(63-21).apply(lambda s: np.log(s.iloc[-1]) - np.log(s.iloc[0]) if len(s.dropna())>0 else np.nan, raw=False)
+    # Volatility & liquidity
+    df["vol20"]   = df["ret_d"].rolling(20).std()
+    df["val20_med"]= df["value_traded"].rolling(20).median()
+    # Relative strength vs VNIndex (excess)
+    df["excess_3m"] = (np.log(df["close"]) - np.log(df["close"].shift(63))) - (np.log(df["vnx_close"]) - np.log(df["vnx_close"].shift(63)))
+    return df
+
+prices = prices.groupby("symbol", group_keys=False).apply(add_features)
+
+# ========= 3) Lọc universe theo ngày
+def universe_mask(day_df):
+    return (day_df["val20_med"] >= MIN_VALUE_TRD) & (day_df["close"] > 5000)  # tránh penny
+
+# ========= 4) Lịch tái cân bằng (thứ Sáu hàng tuần)
+rebal_days = prices["date"].drop_duplicates().to_frame()
+rebal_days["is_rebal"] = rebal_days["date"].dt.to_period("W-FRI").diff().ne(0)
+rebal_calendar = set(rebal_days.loc[rebal_days["is_rebal"], "date"].dt.normalize().tolist())
+
+# ========= 5) Xếp hạng tín hiệu cross-sectional
+def score_snapshot(day_df):
+    # Kết hợp momentum & relative strength (z-score đơn giản)
+    feats = day_df[["mom12_1","mom6_1","mom3_1","excess_3m","vol20"]].copy()
+    # penalize high vol (ổn định hơn)
+    feats["inv_vol"] = -feats["vol20"]
+    z = feats[["mom12_1","mom6_1","mom3_1","excess_3m","inv_vol"]].apply(lambda s: (s - s.mean())/s.std(ddof=0), axis=0)
+    score = z.mean(axis=1)
+    return score
+
+# ========= 6) Backtest
+records = []
+portfolio = {}  # symbol -> shares
+
+def round_lot(shares):
+    return int(np.floor(shares / LOT) * LOT)
+
+def hit_limit(prev_close, today_open):
+    if pd.isna(prev_close) or pd.isna(today_open): return False
+    up_lim = prev_close * (1 + PRICE_LIMIT_PCT)
+    dn_lim = prev_close * (1 - PRICE_LIMIT_PCT)
+    # nếu mở cửa bằng đúng giá trần/sàn ⇒ coi như khó khớp (bảo thủ: không vào/ra)
+    return np.isclose(today_open, up_lim, rtol=0, atol=1e-6) or np.isclose(today_open, dn_lim, rtol=0, atol=1e-6)
+
+dates = prices["date"].drop_duplicates().sort_values().tolist()
+COST = COST_BPS / 1e4
+
+for i, d in enumerate(dates[:-1]):  # dùng next open
+    day = d.normalize()
+    day_px = prices[prices["date"]==d].set_index("symbol")
+    next_px = prices[prices["date"]==dates[i+1]].set_index("symbol")
+
+    # Giá trị danh mục & weight hiện tại
+    port_val = 0.0
+    for s, sh in portfolio.items():
+        if s in day_px.index:
+            port_val += sh * day_px.loc[s, "close"]
+
+    # Rebalance vào ngày lịch
+    if day in rebal_calendar:
+        # Universe & score
+        mask = universe_mask(day_px)
+        candidates = day_px[mask].dropna(subset=["mom12_1","mom6_1","mom3_1","excess_3m","vol20"])
+        if len(candidates) >= TOP_K:
+            scores = score_snapshot(candidates)
+            top = scores.sort_values(ascending=False).head(TOP_K).index.tolist()
+        else:
+            top = []
+
+        # Target weights: equal weight, sau đó sẽ scale theo vol danh mục
+        tgt_w = {s: 1/len(top) for s in top} if len(top) else {}
+
+        # Execution tại **OPEN ngày kế tiếp**
+        # Bán mã không còn trong top
+        to_sell = [s for s in portfolio.keys() if s not in tgt_w]
+        for s in to_sell:
+            if s in next_px.index and not hit_limit(day_px.loc[s,"close"], next_px.loc[s,"open"]):
+                exec_px = next_px.loc[s,"open"]
+                shares = portfolio.pop(s)
+                proceeds = shares * exec_px
+                cost = abs(proceeds) * COST
+                port_val += -cost  # chi phí
+                records.append((dates[i+1], s, -shares, exec_px, -cost, "rebalance_exit"))
+
+        # Mua/cân bằng các mã mục tiêu
+        if len(tgt_w):
+            # Ước tính NAV sau khi bán (đơn giản): port_val hiện tại + mark-to-market
+            nav = 0.0
+            for s, sh in portfolio.items():
+                if s in day_px.index:
+                    nav += sh * day_px.loc[s,"close"]
+            # Phân bổ theo tgt_w
+            for s, w in tgt_w.items():
+                if s not in next_px.index or hit_limit(day_px.loc[s,"close"], next_px.loc[s,"open"]):
+                    continue
+                exec_px = next_px.loc[s,"open"]
+                target_val = w * nav
+                current_val = portfolio.get(s, 0) * (day_px.loc[s,"close"] if s in day_px.index else exec_px)
+                delta_val = target_val - current_val
+                delta_sh = round_lot(delta_val / exec_px)
+                if delta_sh == 0: 
+                    continue
+                cashflow = delta_sh * exec_px
+                cost = abs(cashflow) * COST
+                portfolio[s] = portfolio.get(s, 0) + delta_sh
+                records.append((dates[i+1], s, delta_sh, exec_px, -cost, "rebalance_enter"))
+
+    # Mark-to-market PnL hàng ngày
+    # (nếu không rebalance, vẫn ghi nhận lợi nhuận)
+    for s, sh in list(portfolio.items()):
+        if s in next_px.index:
+            ret = np.log(next_px.loc[s,"close"]) - np.log(day_px.loc[s,"close"])
+            # Không tính phí ở mark-to-market
+            records.append((dates[i+1], s, 0, next_px.loc[s,"close"], 0.0, "mtm"))
+
+bt = pd.DataFrame(records, columns=["date","symbol","shares","price","fee","tag"])
+# Tính equity
+# NAV = sum(shares_t * price_t) + cum_fees
+bt["value"] = bt["shares"] * bt["price"]  # chỉ ghi nhận khi giao dịch (enter/exit)
+fees = bt.groupby("date")["fee"].sum().cumsum().rename("cum_fee")
+# Tính daily portfolio value từ position snapshot
+# Đơn giản: tổng giá trị đóng cửa theo shares đang nắm
+prices_pivot = prices.pivot(index="date", columns="symbol", values="close").fillna(method="ffill")
+pos = pd.DataFrame(0, index=prices_pivot.index, columns=prices_pivot.columns, dtype=float)
+# Replay trades để có matrix shares theo ngày
+for _, r in bt.loc[bt["shares"]!=0, :].iterrows():
+    pos.loc[r["date"]:, r["symbol"]] += r["shares"]
+
+port_val = (pos * prices_pivot).sum(axis=1)
+equity = port_val - fees.reindex(port_val.index).fillna(method="ffill").fillna(0.0)
+equity = equity[equity.notna()]
+log_ret = np.log(equity).diff().dropna()
+
+# Vol targeting cấp danh mục (đơn giản: scale returns để đạt TARGET_VOL)
+realized_vol = log_ret.rolling(60).std() * np.sqrt(252)
+scaler = (TARGET_VOL / realized_vol).clip(upper=2.0).fillna(0.0)
+lt_ret = (log_ret * scaler).dropna()
+equity_vol_target = np.exp(lt_ret.cumsum())
+# Metrics
+def perf_stats(eq):
+    r = np.log(eq).diff().dropna()
+    cagr = eq.iloc[-1] ** (252/len(eq)) - 1
+    vol  = r.std() * np.sqrt(252)
+    sharpe = cagr/vol if vol>0 else 0.0
+    dd = (eq/eq.cummax()-1).min()
+    return {"CAGR":float(cagr),"Vol":float(vol),"Sharpe":float(sharpe),"MaxDD":float(dd)}
+
+raw_stats = perf_stats(np.exp(log_ret.cumsum()))
+vt_stats  = perf_stats(equity_vol_target)
+
+print("== RAW (no vol targeting) ==", {k: round(v,4) for k,v in raw_stats.items()})
+print("== VOL TARGETED            ==", {k: round(v,4) for k,v in vt_stats.items()})
